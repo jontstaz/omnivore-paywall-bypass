@@ -68,7 +68,11 @@ test("proxies through the first provider, sanitises, and caches", async (t) => {
   assert.deepEqual(app.calls, ["13ft"], "second request is served from cache");
 
   const stats = await (await app.get("/stats")).json();
-  assert.deepEqual(stats, { hits: 1, misses: 1, fallback_archive: 0, hit_rate: 0.5 });
+  assert.equal(stats.hits, 1);
+  assert.equal(stats.misses, 1);
+  assert.equal(stats.fallback_archive, 0);
+  assert.equal(stats.hit_rate, 0.5);
+  assert.equal(stats.webhook.total, 0, "no webhook traffic yet");
 });
 
 test("refresh bypasses the cache", async (t) => {
@@ -127,5 +131,12 @@ test("keeps proxying when the cache is down", async (t) => {
 
   assert.equal((await app.get("/?url=https://example.com/e")).status, 200);
   assert.deepEqual(await (await app.get("/health")).json(), { status: "ok", cache: "down" });
-  assert.equal((await app.get("/stats")).status, 503);
+
+  // Proxy counters are lost without Redis, but the webhook totals still answer.
+  const stats = await app.get("/stats");
+  assert.equal(stats.status, 200);
+  const body = await stats.json();
+  assert.equal(body.cache, "down");
+  assert.equal(body.hits, 0);
+  assert.equal(body.webhook.total, 0);
 });

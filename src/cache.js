@@ -50,6 +50,11 @@ function createRedisCache(url, log = () => {}) {
     del: safe((key) => client.del(key), null),
     incr: safe((key) => client.incr(key), null),
     getMany: safe((keys) => client.mGet(keys), null),
+    lpush: safe((key, value) => client.lPush(key, value), null),
+    ltrim: safe((key, start, stop) => client.lTrim(key, start, stop), null),
+    lrange: safe((key, start, stop) => client.lRange(key, start, stop), null),
+    hincrby: safe((key, field, increment) => client.hIncrBy(key, field, increment), null),
+    hgetall: safe((key) => client.hGetAll(key), null),
     async close() {
       if (client.isOpen) await client.quit().catch(() => {});
     },
@@ -59,6 +64,8 @@ function createRedisCache(url, log = () => {}) {
 /** In-process cache with the same interface; used by the tests. */
 function createMemoryCache() {
   const entries = new Map();
+  const lists = new Map();
+  const hashes = new Map();
 
   const read = (key) => {
     const entry = entries.get(key);
@@ -88,6 +95,35 @@ function createMemoryCache() {
     },
     async getMany(keys) {
       return keys.map(read);
+    },
+    async lpush(key, value) {
+      const list = lists.get(key) || [];
+      list.unshift(String(value));
+      lists.set(key, list);
+      return list.length;
+    },
+    async ltrim(key, start, stop) {
+      const list = lists.get(key);
+      if (!list) return null;
+      const end = stop < 0 ? list.length + stop + 1 : stop + 1;
+      lists.set(key, list.slice(start, end));
+      return null;
+    },
+    async lrange(key, start, stop) {
+      const list = lists.get(key) || [];
+      const end = stop < 0 ? list.length + stop + 1 : stop + 1;
+      return list.slice(start, end);
+    },
+    async hincrby(key, field, increment) {
+      const hash = hashes.get(key) || new Map();
+      const next = Number(hash.get(field) || 0) + Number(increment);
+      hash.set(field, next);
+      hashes.set(key, hash);
+      return next;
+    },
+    async hgetall(key) {
+      const hash = hashes.get(key);
+      return hash ? Object.fromEntries([...hash].map(([field, value]) => [field, String(value)])) : {};
     },
     async close() {},
   };

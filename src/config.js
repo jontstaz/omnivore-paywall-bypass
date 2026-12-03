@@ -29,6 +29,8 @@ function loadConfig(env = process.env) {
     // Off by default: without it, targets that resolve to loopback, LAN or
     // other private ranges are refused (see src/url.js).
     allowPrivateTargets: env.ALLOW_PRIVATE_TARGETS === "true",
+    // How many webhook runs the history keeps (and the dashboard lists).
+    historyLimit: positiveInt(env, "WEBHOOK_HISTORY_SIZE", 500),
     omnivore: {
       apiUrl: env.OMNIVORE_API_URL || "http://omnivore-api:4000/api/graphql",
       apiKey: env.OMNIVORE_API_KEY || "",

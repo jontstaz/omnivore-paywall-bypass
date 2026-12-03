@@ -138,6 +138,7 @@ function renderHomePage({ prefill = "", refresh = false, error = "" } = {}) {
       </form>
 
       <div class="links">
+        <a href="/history">Webhook history</a>
         <a href="/stats">Stats</a>
         <a href="/health">Health</a>
       </div>

@@ -76,6 +76,7 @@ async function startSidecar({ env = {}, article = truncated, provider = () => ne
     providerCalls,
     post: (body, headers = {}) => postTo("/webhook/omnivore", body, headers),
     postTo,
+    get: (path) => fetch(base + path),
     idle: () => app.webhook.idle(),
     close: () => new Promise((resolve) => server.close(resolve)),
   };
@@ -295,4 +296,79 @@ test("rejects a webhook with no page reference and malformed JSON", async (t) =>
   assert.equal(array.status, 400);
   await app.idle();
   assert.equal(app.saves.length, 0);
+});
+
+test("journal and dashboard show the run, its provider and its sizes", async (t) => {
+  const app = await startSidecar();
+  t.after(app.close);
+
+  await app.post(pageCreated());
+  await app.idle();
+
+  const { totals, entries } = await (await app.get("/api/webhook/history")).json();
+
+  assert.equal(entries.length, 1);
+  const [run] = entries;
+  assert.equal(run.outcome, "updated");
+  assert.equal(run.url, URL);
+  assert.equal(run.title, "Budget 2026");
+  assert.equal(run.provider, "13ft");
+  assert.equal(run.paywalled, true);
+  assert.equal(run.originalChars, 12);
+  assert.ok(run.finalChars > 500);
+  assert.equal(run.bytesAdded, run.finalChars - 12);
+  assert.ok(run.durationMs >= 0);
+
+  assert.equal(totals.total, 1);
+  assert.equal(totals.updated, 1);
+  assert.equal(totals.success_rate, 1);
+  assert.equal(totals.providers["13ft"], 1);
+  assert.equal(totals.chars_added, run.bytesAdded);
+
+  const page = await app.get("/history");
+  assert.equal(page.status, 200);
+  const html = await page.text();
+  assert.match(html, /Webhook history/);
+  assert.match(html, /Budget 2026/);
+  assert.match(html, /badge-updated/);
+  assert.match(html, /13ft/);
+});
+
+test("the dashboard filters by outcome and survives an empty journal", async (t) => {
+  const app = await startSidecar();
+  t.after(app.close);
+
+  const empty = await (await app.get("/history")).text();
+  assert.match(empty, /No webhook traffic yet/);
+
+  await app.post(pageCreated());
+  await app.idle();
+  await app.post(pageCreated());
+  await app.idle();
+
+  const duplicates = await (await app.get("/history?outcome=duplicate")).text();
+  assert.match(duplicates, /Duplicate/);
+  assert.doesNotMatch(duplicates, /class="badge badge-updated"/, "filtered view only shows duplicates");
+  assert.match(duplicates, /class="badge badge-duplicate"/);
+
+  const { totals } = await (await app.get("/api/webhook/history?limit=1")).json();
+  assert.equal(totals.total, 2);
+  assert.equal(totals.duplicate, 1);
+});
+
+test("rejected and ignored requests are journaled honestly", async (t) => {
+  const app = await startSidecar({ env: { WEBHOOK_SECRET: "s3cret" } });
+  t.after(app.close);
+
+  await app.post(pageCreated(), { authorization: "wrong" });
+  // Correctly signed, but not a page creation: ignored before any work, and
+  // deliberately absent from the journal.
+  await app.post({ action: "updated", userId: "u", page: { id: ID, url: URL } }, { authorization: "s3cret" });
+  await app.idle();
+
+  const { totals, entries } = await (await app.get("/api/webhook/history")).json();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].outcome, "unauthorized");
+  assert.equal(totals.unauthorized, 1);
+  assert.equal(totals.handled, 0);
 });

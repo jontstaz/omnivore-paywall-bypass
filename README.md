@@ -52,6 +52,8 @@ Omnivore save ──► PAGE_CREATED webhook ──► sidecar :3000/webhook/omn
    article is left alone.
 5. A cooldown keyed by URL and page id (10 minutes by default) stops the
    `PAGE_CREATED` that `savePage` itself emits from starting over.
+6. Every run is journaled: what was decided, by which provider, how many
+   characters it gained, and how long it took. `/history` renders it.
 
 ## Setup
 
@@ -180,6 +182,23 @@ webhook: updated https://www.smh.com.au/… via ladder-go (180 -> 7421 chars)
 Every outcome logs one line: `skipped`, `paywall detected`, `updated`, `aborted` or
 `failed`, with the reason.
 
+The same runs are on `http://<sidecar-host>:3000/history`: totals, a 24-hour activity
+strip, and a row per webhook — article, outcome, provider, character count before and
+after, duration and reason — filterable by outcome. The JSON behind it is at
+`/api/webhook/history`.
+
+### Why "skipped duplicate" appears in the log
+
+`savePage` writes the page back to Omnivore, and Omnivore fires `PAGE_CREATED` for
+that write too. The second event is the sidecar hearing its own echo; the cooldown
+recognises the same URL and id and drops it before any fetching. It shows up in the
+journal as `duplicate` and does not count towards the success rate. Seeing one
+duplicate after each update is the loop guard working — without it, every save would
+start another round.
+
+Duplicates are not the same as `skipped`: a *skip* is an article Omnivore already had
+in full, so there was nothing to repair.
+
 ## The ruleset
 
 `ladder/ruleset.yaml` adds rules for Australian mastheads. `ladder-go` loads it
@@ -219,8 +238,10 @@ rule; the script is a YAML anchor (`*paywall-removal`), so it is defined once.
 | `POST` | `/webhook/omnivore` | Omnivore webhook; `202` when accepted, `401` with a bad secret, `200` for ignored events |
 | `GET` | `/?url=…&refresh=1` | Original proxy: fetch, sanitize and return a page |
 | `GET` | `/archive?url=…` | Redirect to archive.today for a URL |
+| `GET` | `/history` | Dashboard: totals, 24-hour activity, recent runs |
+| `GET` | `/api/webhook/history?limit=n` | The same runs and totals as JSON |
 | `GET` | `/health` | Liveness plus cache state |
-| `GET` | `/stats` | Proxy hit/miss counters |
+| `GET` | `/stats` | Proxy counters plus the webhook totals |
 
 ## Configuration reference
 
@@ -239,6 +260,7 @@ rule; the script is a YAML anchor (`*paywall-removal`), so it is defined once.
 | `MIN_CONTENT_LENGTH` | `500` | Articles with less text are treated as truncated |
 | `OMNIVORE_BYPASS_LABEL` | — | Label applied after a successful unlock |
 | `WEBHOOK_COOLDOWN_SECONDS` | `600` | Duplicate-processing window; `0` disables it |
+| `WEBHOOK_HISTORY_SIZE` | `500` | Webhook runs kept for the dashboard |
 
 Short-form domains (`x.com`, `twitter.com`, `reddit.com`, `github.com`) are exempt
 from the length rule, since their posts really are short.
@@ -267,6 +289,8 @@ src/sanitize.js   script stripping and <base> injection
 src/paywall.js    truncation and paywall-phrase detection
 src/omnivore.js   GraphQL client: article query and savePage mutation
 src/webhook.js    signature check, payload parsing, bypass pipeline, cooldown
+src/history.js    capped run journal and totals, in Redis or in memory
+src/dashboard.js  server-rendered /history page
 src/cache.js      Redis cache that never blocks a request; in-memory cache for tests
 src/views.js      the home page
 ladder/           custom ladder-go ruleset

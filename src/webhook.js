@@ -89,7 +89,7 @@ function normalizeKey(value) {
   return String(value).trim().toLowerCase().replace(/#.*$/, "");
 }
 
-function createWebhook({ config, cache, omnivore, fetchImpl = fetch, log = () => {} }) {
+function createWebhook({ config, cache, omnivore, history, fetchImpl = fetch, log = () => {} }) {
   const { minContentLength, bypassLabel, webhookSecret } = config.omnivore;
   const cooldown = createCooldown({ cache, seconds: config.omnivore.cooldownSeconds });
   const pending = new Set();
@@ -112,85 +112,126 @@ function createWebhook({ config, cache, omnivore, fetchImpl = fetch, log = () =>
     return provided !== "" && secretEquals(webhookSecret, provided);
   }
 
-  async function processArticle({ id, slug, url }) {
+  async function processArticle({ id, slug, url, startedAt = Date.now() }) {
     const keys = [...new Set([url, id, slug].filter(Boolean).map(normalizeKey))];
+    const context = { id, slug, url, title: null, provider: null, paywalled: false, textLength: 0 };
 
-    for (const key of keys) {
-      if (await cooldown.seen(key)) {
-        log(`webhook: skipped duplicate ${url || id || slug}`);
-        return;
+    // Every branch of the pipeline ends in exactly one journal entry, which is
+    // what the dashboard counts.
+    function record(outcome, reason, extra = {}) {
+      const entry = {
+        outcome,
+        reason,
+        url: context.url || null,
+        id: context.id || null,
+        slug: context.slug || null,
+        title: context.title || null,
+        provider: context.provider || null,
+        paywalled: context.paywalled,
+        originalChars: context.textLength || null,
+        finalChars: extra.finalChars ?? null,
+        bytesAdded: extra.bytesAdded ?? null,
+        durationMs: Date.now() - startedAt,
+      };
+      return history ? history.add(entry) : Promise.resolve();
+    }
+
+    async function attempt() {
+      for (const key of keys) {
+        if (await cooldown.seen(key)) {
+          log(`webhook: skipped duplicate ${url || id || slug}`);
+          return record("duplicate", "processed within the cooldown window");
+        }
       }
-    }
-    // Remember before any network work so the write's own webhook is caught
-    // even if it arrives while providers are still fetching.
-    for (const key of keys) await cooldown.remember(key);
+      // Remember before any network work so the write's own webhook is caught
+      // even if it arrives while providers are still fetching.
+      for (const key of keys) await cooldown.remember(key);
 
-    let article = null;
-    if (id || slug) {
-      article = await omnivore.getArticle(id || slug);
-      if (!article) log(`webhook: no Omnivore article for ${id || slug}, using the webhook URL`);
-    }
+      let article = null;
+      if (id || slug) {
+        article = await omnivore.getArticle(id || slug);
+        if (!article) log(`webhook: no Omnivore article for ${id || slug}, using the webhook URL`);
+      }
 
-    const articleUrl = url || article?.url;
-    if (!articleUrl) {
-      log(`webhook: failed: no URL for ${id || slug}`);
-      return;
-    }
+      const articleUrl = url || article?.url;
+      if (!articleUrl) {
+        log(`webhook: failed: no URL for ${id || slug}`);
+        return record("failed", "no URL in the payload or in Omnivore");
+      }
 
-    const original = article?.content || "";
-    const detection = detectPaywall({ url: articleUrl, content: original, minContentLength });
+      context.url = articleUrl;
+      context.id = id || article?.id || null;
+      context.slug = slug || article?.slug || null;
+      context.title = article?.title || null;
 
-    if (!detection.paywalled) {
-      log(`webhook: skipped ${articleUrl} (${detection.reason})`);
-      return;
-    }
+      const original = article?.content || "";
+      const detection = detectPaywall({ url: articleUrl, content: original, minContentLength });
+      context.paywalled = detection.paywalled;
+      context.textLength = detection.textLength;
 
-    log(`webhook: paywall detected on ${articleUrl} (${detection.reason})`);
+      if (!detection.paywalled) {
+        log(`webhook: skipped ${articleUrl} (${detection.reason})`);
+        return record("skipped", detection.reason);
+      }
 
-    let html = null;
-    let used = null;
-    for (const name of strategyFor(articleUrl)) {
-      html = await fetchVia(name, config.providers[name], articleUrl, {
-        timeoutMs: config.timeoutMs,
-        maxBytes: config.maxBytes,
-        fetchImpl,
-        log,
+      log(`webhook: paywall detected on ${articleUrl} (${detection.reason})`);
+
+      let html = null;
+      for (const name of strategyFor(articleUrl)) {
+        html = await fetchVia(name, config.providers[name], articleUrl, {
+          timeoutMs: config.timeoutMs,
+          maxBytes: config.maxBytes,
+          fetchImpl,
+          log,
+        });
+        if (html) {
+          context.provider = name;
+          break;
+        }
+      }
+
+      if (!html) {
+        log(`webhook: failed: no provider returned ${articleUrl}`);
+        return record("failed", "no provider returned the article");
+      }
+
+      const page = sanitizeHtml(injectBaseTag(html, articleUrl));
+      if (isBlocked(page)) {
+        log(`webhook: aborted: ${context.provider} returned a block page for ${articleUrl}`);
+        return record("aborted", `${context.provider} returned a block page`);
+      }
+
+      const bypassedLength = textLength(page);
+      // 20% is the point where the difference cannot be boilerplate: a paywall
+      // strip adds a byline and a cookie notice, not a fifth of the article.
+      const longer = bypassedLength >= detection.textLength * 1.2;
+      if (!longer || bypassedLength <= minContentLength) {
+        const message = `${context.provider} gave ${bypassedLength} chars vs ${detection.textLength} already stored`;
+        log(`webhook: aborted: ${message} for ${articleUrl}`);
+        return record("aborted", message, { finalChars: bypassedLength });
+      }
+
+      await omnivore.savePage(articleUrl, page, [bypassLabel]);
+      log(`webhook: updated ${articleUrl} via ${context.provider} (${detection.textLength} -> ${bypassedLength} chars)`);
+      return record("updated", "content replaced", {
+        finalChars: bypassedLength,
+        bytesAdded: bypassedLength - detection.textLength,
       });
-      if (html) {
-        used = name;
-        break;
-      }
     }
 
-    if (!html) {
-      log(`webhook: failed: no provider returned ${articleUrl}`);
-      return;
+    try {
+      return await attempt();
+    } catch (err) {
+      log(`webhook: failed: ${err.message}`);
+      await record("failed", err.message);
+      throw err;
     }
-
-    const page = sanitizeHtml(injectBaseTag(html, articleUrl));
-    if (isBlocked(page)) {
-      log(`webhook: aborted: ${used} returned a block page for ${articleUrl}`);
-      return;
-    }
-
-    const bypassedLength = textLength(page);
-    // 20% is the point where the difference cannot be boilerplate: a paywall
-    // strip adds a byline and a cookie notice, not a fifth of the article.
-    const longer = bypassedLength >= detection.textLength * 1.2;
-    if (!longer || bypassedLength <= minContentLength) {
-      log(
-        `webhook: aborted: ${used} gave ${bypassedLength} chars vs ${detection.textLength} already stored for ${articleUrl}`,
-      );
-      return;
-    }
-
-    await omnivore.savePage(articleUrl, page, [bypassLabel]);
-    log(`webhook: updated ${articleUrl} via ${used} (${detection.textLength} -> ${bypassedLength} chars)`);
   }
 
   async function handler(req, res) {
     if (!authorized(req)) {
       log("webhook: rejected request with a bad or missing secret");
+      history?.add({ outcome: "unauthorized", reason: "bad or missing secret", durationMs: 0 });
       return res.status(401).json({ error: "unauthorized" });
     }
 
