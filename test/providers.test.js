@@ -52,7 +52,13 @@ test("non-200, blocked, oversized and failed responses return null", async () =>
 test("times out slow providers", async () => {
   const slow = (url, { signal }) =>
     new Promise((resolve, reject) => {
-      signal.addEventListener("abort", () => reject(signal.reason));
+      // AbortSignal.timeout's timer does not hold the event loop open, and a
+      // promise nobody settles would let the test end before the abort.
+      const keepAlive = setTimeout(() => reject(new Error("never aborted")), 5000);
+      signal.addEventListener("abort", () => {
+        clearTimeout(keepAlive);
+        reject(signal.reason);
+      });
     });
   const logs = [];
   const result = await fetchVia("ladder-go", "http://p", "https://example.com/", {
