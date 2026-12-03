@@ -1,16 +1,17 @@
 name: build
 
-# Pushing a tag like v1.0.0 publishes ghcr.io/cookingmeister/smart-paywall-proxy:1.0.0.
-# Pull requests only build, to catch a broken Dockerfile before it is tagged.
+# Pushes to main and v* tags publish jontstaz/omnivore-paywall-bypass on Docker
+# Hub, multi-arch. Pull requests only test and build, so a broken Dockerfile is
+# caught before it is ever tagged.
 on:
   push:
-    tags: ["v*.*.*"]
+    branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -30,27 +31,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # arm64 is emulated on the amd64 runner; buildx drives both platforms.
+      - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
         if: github.event_name != 'pull_request'
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/cookingmeister/smart-paywall-proxy
+          images: jontstaz/omnivore-paywall-bypass
           tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
-            type=sha
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short
 
       - uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

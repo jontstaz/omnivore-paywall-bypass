@@ -7,6 +7,9 @@
 # a shared webhook cooldown across restarts.
 services:
   omnivore-paywall-bypass:
+    # `docker compose up -d` uses the published multi-arch image; add --build
+    # to rebuild it from this checkout instead.
+    image: jontstaz/omnivore-paywall-bypass:latest
     build: .
     depends_on:
       ladder13ft:

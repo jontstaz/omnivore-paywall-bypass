@@ -77,9 +77,13 @@ The rest — `TIMEOUT`, `MAX_BYTES`, the provider URLs, `FLARESOLVERR_HOST`,
 ### 2. Start the stack
 
 ```sh
-docker compose up -d --build          # sidecar + 13ft + ladder-go
+docker compose up -d                  # published image + 13ft + ladder-go
+docker compose up -d --build          # …or build the sidecar from this checkout
 docker compose --profile redis up -d  # optional shared cache
 ```
+
+The sidecar image is published to Docker Hub as
+`jontstaz/omnivore-paywall-bypass` for `linux/amd64` and `linux/arm64`.
 
 `FLARESOLVERR_HOST` points at an existing FlareSolverr instance; this stack does not
 run one. `ladder-go` appends `/v1` to that host itself, so do not include `/v1` in
@@ -279,11 +283,28 @@ docker compose up --build   # full stack on http://localhost:3000
 
 ## Release
 
+The `build` workflow tests, then builds and pushes a multi-arch image
+(`linux/amd64`, `linux/arm64`) to Docker Hub. It runs on pushes to `main`, on `v*`
+tags, on pull requests (test and build only, never a push) and on demand from the
+Actions tab.
+
 ```sh
-git tag v2.0.0 && git push origin v2.0.0
+git tag v2.1.0 && git push origin v2.1.0
 ```
 
-The `build` workflow runs the tests, then publishes
-`ghcr.io/cookingmeister/smart-paywall-proxy:2.0.0`. The first publish creates the
-package as private; set it to public once under the package's settings on GitHub so
-the cluster can pull it without a credential.
+Resulting tags on `jontstaz/omnivore-paywall-bypass`:
+
+| Trigger | Tags |
+| --- | --- |
+| push to `main` | `latest`, `sha-<short>` |
+| tag `v2.1.0` | `2.1.0`, `2.1`, `sha-<short>` |
+| pull request | none (built, not pushed) |
+
+It needs two repository secrets: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a
+Docker Hub access token with read/write scope, not the account password).
+
+```sh
+docker pull jontstaz/omnivore-paywall-bypass:latest
+docker run --rm -p 3000:3000 -e OMNIVORE_API_URL=… -e OMNIVORE_API_KEY=… \
+  jontstaz/omnivore-paywall-bypass:latest
+```
