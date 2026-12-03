@@ -5,6 +5,13 @@ function positiveInt(env, name, fallback) {
   return Number.isInteger(value) && value > 0 ? value : fallback;
 }
 
+// Zero is a valid setting for the cooldown (disabled), so it needs its own
+// reader rather than positiveInt.
+function nonNegativeInt(env, name, fallback) {
+  const value = Number(env[name]);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
 function loadConfig(env = process.env) {
   return {
     port: positiveInt(env, "PORT", 3000),
@@ -22,6 +29,18 @@ function loadConfig(env = process.env) {
     // Off by default: without it, targets that resolve to loopback, LAN or
     // other private ranges are refused (see src/url.js).
     allowPrivateTargets: env.ALLOW_PRIVATE_TARGETS === "true",
+    omnivore: {
+      apiUrl: env.OMNIVORE_API_URL || "http://omnivore-api:4000/api/graphql",
+      apiKey: env.OMNIVORE_API_KEY || "",
+      // Empty means the endpoint is open to anything that can reach it.
+      webhookSecret: env.WEBHOOK_SECRET || "",
+      // Below this the article is assumed to be truncated, not short.
+      minContentLength: positiveInt(env, "MIN_CONTENT_LENGTH", 500),
+      bypassLabel: env.OMNIVORE_BYPASS_LABEL || "",
+      // savePage writes the page back, which fires another PAGE_CREATED;
+      // this window is what breaks that loop.
+      cooldownSeconds: nonNegativeInt(env, "WEBHOOK_COOLDOWN_SECONDS", 600),
+    },
   };
 }
 

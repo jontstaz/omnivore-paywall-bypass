@@ -1,0 +1,97 @@
+# Extra rules for ladder-go, mounted at /ruleset.yaml and loaded before the
+# upstream everywall/ladder-rules file (RULESET takes a semicolon-separated
+# list). The first matching rule wins, so anything here shadows upstream.
+#
+# Two kinds of publisher:
+#   * News Corp / Nine titles behind Cloudflare, which need a real browser, so
+#     FlareSolverr renders the page and the injection strips the overlay from
+#     the rendered DOM.
+#   * Titles that serve crawlers the whole article, so a Googlebot identity is
+#     enough and no browser is needed.
+#
+# The injection only un-hides blocks that still contain article paragraphs;
+# everything else (offer modals, metres, empty wrappers) is removed outright.
+
+- domains:
+    - www.smh.com.au
+    - www.theage.com.au
+    - www.brisbanetimes.com.au
+    - www.watoday.com.au
+  useFlareSolverr: true
+  injections: &paywall-removal
+    - position: head
+      append: |
+        <script>
+        document.addEventListener('DOMContentLoaded', function () {
+          var SEL = '[class*="paywall" i],[id*="paywall" i],[class*="regwall" i],[id*="regwall" i],[class*="Paywall" i],[data-testid*="paywall" i],[id^="piano"],[class*="piano-office" i],[class*="piano-offer" i]';
+          document.querySelectorAll(SEL).forEach(function (el) {
+            if (el.querySelectorAll('p').length > 2) {
+              el.style.setProperty('display', 'block', 'important');
+              el.style.setProperty('max-height', 'none', 'important');
+              el.style.setProperty('height', 'auto', 'important');
+              el.style.setProperty('overflow', 'visible', 'important');
+              el.style.setProperty('opacity', '1', 'important');
+              el.style.setProperty('filter', 'none', 'important');
+              el.style.setProperty('position', 'static', 'important');
+              el.removeAttribute('aria-hidden');
+            } else {
+              el.remove();
+            }
+          });
+          document.documentElement.style.setProperty('overflow', 'auto', 'important');
+          document.body.style.setProperty('overflow', 'auto', 'important');
+          document.body.style.setProperty('position', 'static', 'important');
+        });
+        </script>
+
+- domain: www.afr.com
+  useFlareSolverr: true
+  injections: *paywall-removal
+
+- domains: &googlebot-titles
+    - www.news.com.au
+    - www.dailytelegraph.com.au
+    - www.heraldsun.com.au
+    - www.couriermail.com.au
+    - www.perthnow.com.au
+    - www.adelaidenow.com.au
+    - www.geelongadvertiser.com.au
+    - www.thechronicle.com.au
+    - www.townsvillebulletin.com.au
+    - www.cairnspost.com.au
+    - www.goldcoastbulletin.com.au
+    - www.themercury.com.au
+    - www.examiner.com.au
+    - www.weeklytimesnow.com.au
+    - www.foxsports.com.au
+    - www.theaustralian.com.au
+  headers: &googlebot-headers
+    user-agent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    referer: "https://www.google.com/"
+    x-forwarded-for: "66.249.66.1"
+  injections: *paywall-removal
+
+- domains:
+    - www.canberratimes.com.au
+    - www.theland.com.au
+    - www.illawarramercury.com.au
+    - www.newcastleherald.com.au
+    - www.bordermail.com.au
+    - www.bendigoadvertiser.com.au
+    - www.centralwesterndaily.com.au
+    - www.dailyadvertiser.com.au
+    - www.dailyliberal.com.au
+    - www.mailtimes.com.au
+    - www.northerndailyleader.com.au
+    - www.portnews.com.au
+    - www.standard.net.au
+    - www.westernadvocate.com.au
+  headers: *googlebot-headers
+  injections: *paywall-removal
+
+- domains:
+    - thewest.com.au
+    - www.crikey.com.au
+    - www.thesaturdaypaper.com.au
+  headers: *googlebot-headers
+  injections: *paywall-removal

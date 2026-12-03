@@ -1,0 +1,67 @@
+# Local development stack. The homelab runs this in Kubernetes; see the
+# talos-cluster repo (apps/talos-cluster-1/smart-paywall-proxy).
+#
+# FlareSolverr is not part of this stack: it runs separately on the LAN and
+# ladder-go calls it directly (FLARESOLVERR_HOST). Redis is optional; start it
+# with `docker compose --profile redis up -d` when you want a shared cache and
+# a shared webhook cooldown across restarts.
+services:
+  omnivore-paywall-bypass:
+    build: .
+    depends_on:
+      ladder13ft:
+        condition: service_started
+      ladder-go:
+        condition: service_started
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # FlareSolverr renders pages in a real browser, which routinely takes
+      # 10-15 s; the old 5 s budget turned every such page into a failure.
+      TIMEOUT: "20000"
+      MAX_BYTES: ${MAX_BYTES:-5242880}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      LADDER13FT_URL: "http://ladder13ft:5000"
+      LADDER_GO_URL: "http://ladder-go:8080"
+      OMNIVORE_API_URL: ${OMNIVORE_API_URL:-http://omnivore-api:4000/api/graphql}
+      OMNIVORE_API_KEY: ${OMNIVORE_API_KEY:-}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+      MIN_CONTENT_LENGTH: ${MIN_CONTENT_LENGTH:-500}
+      OMNIVORE_BYPASS_LABEL: ${OMNIVORE_BYPASS_LABEL:-}
+      WEBHOOK_COOLDOWN_SECONDS: ${WEBHOOK_COOLDOWN_SECONDS:-600}
+      ALLOW_PRIVATE_TARGETS: ${ALLOW_PRIVATE_TARGETS:-false}
+      TZ: "UTC"
+
+  # Same versions the cluster pins. Note the tag styles differ upstream.
+  ladder13ft:
+    image: ghcr.io/wasi-master/13ft:latest
+
+  ladder-go:
+    image: ghcr.io/everywall/ladder:latest
+    volumes:
+      # Our rules load first, so they shadow any upstream rule for the same
+      # domain; the upstream file still covers everything else.
+      - ./ladder/ruleset.yaml:/ruleset.yaml:ro
+    environment:
+      RULESET: "/ruleset.yaml;https://raw.githubusercontent.com/everywall/ladder-rules/main/ruleset.yaml"
+      # ladder appends /v1 itself, so this is the bare host:port.
+      FLARESOLVERR_HOST: ${FLARESOLVERR_HOST:-http://192.168.0.203:8193}
+      FLARESOLVERR_URL: ${FLARESOLVERR_URL:-http://192.168.0.203:8193/v1}
+      TZ: "UTC"
+
+  redis:
+    image: redis:8-alpine
+    profiles: ["redis"]
+    command:
+      - redis-server
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
