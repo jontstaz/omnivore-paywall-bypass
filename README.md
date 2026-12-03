@@ -95,15 +95,23 @@ curl -s localhost:3000/health
 
 ### 3. Register the webhook in Omnivore
 
-In the Omnivore web UI open **Settings → Webhooks** (some versions list it under
-**Settings → Integrations**), add a webhook and choose:
+Current Omnivore builds deliver webhooks through **rules**. In the Omnivore web UI:
 
-- **URL**: `http://<sidecar-host>:3000/webhook/omnivore`
-  (append `?token=<WEBHOOK_SECRET>` when you set one)
-- **Event types**: `PAGE_CREATED` only
-- **Method**: `POST`, **Content type**: `application/json`
+1. Open **Settings → Rules** and click **Create a new rule**.
+2. Name it anything (e.g. `Paywall bypass`), leave **Filter** empty — Omnivore
+   defaults it to `in:all` — and set **When** to `PAGE_CREATED`. Click **OK**.
+3. On the new rule, click **Add Action**, choose **Webhook**, paste
+   `http://<sidecar-host>:3000/webhook/omnivore` (plus `?token=<WEBHOOK_SECRET>` if
+   you set one) and click **OK**.
 
-If your build has no working webhook form, create it through the API instead:
+The rule is active immediately. Two consequences of how rules work:
+
+- A rule allows one action of each type, so a second webhook URL needs a second rule.
+- The filter must not be empty when set through the API. `in:all` is the UI default
+  and matches everything.
+
+Older builds (and builds that still expose **Settings → Webhooks**) can use the
+legacy webhook instead; it sends the same payload:
 
 ```sh
 curl -sS -X POST "$OMNIVORE_API_URL" \
@@ -121,9 +129,34 @@ curl -sS -X POST "$OMNIVORE_API_URL" \
   }'
 ```
 
+Headless equivalents for the rules route, and for pre-seeding a fresh instance:
+
+```sh
+curl -sS -X POST "$OMNIVORE_API_URL" \
+  -H "Authorization: $OMNIVORE_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": "mutation SetRule($input: SetRuleInput!) { setRule(input: $input) { ... on SetRuleSuccess { rule { id name eventTypes actions { type params } } } ... on SetRuleError { errorCodes } } }",
+    "variables": { "input": {
+      "name": "Paywall bypass",
+      "filter": "in:all",
+      "actions": [{ "type": "WEBHOOK", "params": ["http://<sidecar-host>:3000/webhook/omnivore"] }],
+      "enabled": true,
+      "eventTypes": ["PAGE_CREATED"]
+    } }
+  }'
+```
+
+Both routes POST the same body, which is what the sidecar parses:
+
+```json
+{ "action": "created", "userId": "…", "page": { "id": "…", "slug": "…", "url": "…" } }
+```
+
 The URL is fetched by the Omnivore API container, so it must be reachable from
 there — `http://host.docker.internal:3000/…`, the compose service name, or the LAN
-address, not `localhost` unless both run in the same container.
+address, not `localhost` unless both run in the same container. Delivery times out
+after 5 s, which is why the sidecar answers `202` before doing any work.
 
 ### 4. Watch it work
 
