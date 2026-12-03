@@ -48,7 +48,7 @@
   useFlareSolverr: true
   injections: *paywall-removal
 
-- domains: &googlebot-titles
+- domains:
     - www.news.com.au
     - www.dailytelegraph.com.au
     - www.heraldsun.com.au
