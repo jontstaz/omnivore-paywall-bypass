@@ -20,60 +20,74 @@ function mockFetch(reply) {
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status });
 
-test("getArticle queries by id when given a UUID", async () => {
-  const { calls, fetchImpl } = mockFetch(() =>
-    json({ data: { article: { id: UUID, slug: "budget", url: "https://e.com/a", title: "T", content: "<p>x</p>", wordsCount: 1 } } }),
-  );
+// Shape returned by Omnivore for `article`: the ArticleResult union.
+const articleSuccess = (article) => json({ data: { article: { __typename: "ArticleSuccess", article } } });
+
+const ARTICLE = {
+  id: UUID,
+  slug: "budget-2026",
+  url: "https://www.smh.com.au/politics/budget-2026",
+  title: "Budget 2026",
+  content: "<p>Full text</p>",
+  wordsCount: 900,
+};
+
+test("getArticle asks the article query with the slug and API key", async () => {
+  const { calls, fetchImpl } = mockFetch(() => articleSuccess(ARTICLE));
   const client = createOmnivoreClient({ apiUrl: "http://omnivore/api/graphql", apiKey: "key-123", fetchImpl });
 
-  const article = await client.getArticle(UUID);
+  const article = await client.getArticle("budget-2026");
 
-  assert.equal(article.id, UUID);
+  assert.deepEqual(article, ARTICLE);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, "http://omnivore/api/graphql");
   assert.equal(calls[0].init.method, "POST");
   assert.equal(calls[0].init.headers.authorization, "key-123");
-  assert.match(calls[0].body.query, /article\(id: \$id, slug: \$slug\)/);
-  assert.deepEqual(calls[0].body.variables, { id: UUID });
+  assert.match(calls[0].body.query, /article\(slug: \$slug, username: \$username\)/);
+  assert.deepEqual(calls[0].body.variables, { slug: "budget-2026", username: "" });
 });
 
-test("getArticle queries by slug and falls back to the other argument", async () => {
-  const { calls, fetchImpl } = mockFetch((body) =>
-    body.variables.slug
-      ? json({ data: { article: null } })
-      : json({ data: { article: { id: UUID, slug: "a-slug" } } }),
-  );
+test("getArticle passes a page id through the slug argument", async () => {
+  // Omnivore's resolver queries id when the slug is a UUID, so the client does
+  // not need to know which one it holds.
+  const { calls, fetchImpl } = mockFetch(() => articleSuccess(ARTICLE));
   const client = createOmnivoreClient({ apiUrl: "http://x", fetchImpl });
 
-  const article = await client.getArticle("a-slug");
-
-  assert.equal(article.id, UUID);
-  assert.deepEqual(calls[0].body.variables, { slug: "a-slug" });
-  assert.deepEqual(calls[1].body.variables, { id: "a-slug" });
+  assert.deepEqual(await client.getArticle(UUID), ARTICLE);
+  assert.deepEqual(calls[0].body.variables, { slug: UUID, username: "" });
   // No key configured, so no Authorization header is invented.
   assert.equal(calls[0].init.headers.authorization, undefined);
 });
 
-test("getArticle returns null when Omnivore has no such page", async () => {
-  const { fetchImpl } = mockFetch(() => json({ data: { article: null } }));
+test("getArticle returns null when Omnivore reports NOT_FOUND", async () => {
+  const { fetchImpl } = mockFetch(() => json({ data: { article: { __typename: "ArticleError", errorCodes: ["NOT_FOUND"] } } }));
   const client = createOmnivoreClient({ apiUrl: "http://x", fetchImpl });
   assert.equal(await client.getArticle("missing"), null);
 });
 
+test("getArticle raises error codes other than NOT_FOUND", async () => {
+  const { fetchImpl } = mockFetch(() => json({ data: { article: { errorCodes: ["BAD_DATA"] } } }));
+  const client = createOmnivoreClient({ apiUrl: "http://x", fetchImpl });
+  await assert.rejects(client.getArticle("slug"), /BAD_DATA/);
+});
+
 test("savePage sends the documented SavePageInput shape", async () => {
-  const { calls, fetchImpl } = mockFetch(() => json({ data: { savePage: { clientRequestId: "abc" } } }));
+  const { calls, fetchImpl } = mockFetch(() =>
+    json({ data: { savePage: { __typename: "SaveSuccess", url: "https://e.com/a", clientRequestId: "abc" } } }),
+  );
   const client = createOmnivoreClient({ apiUrl: "http://x", apiKey: "k", fetchImpl });
 
   await client.savePage("https://e.com/a", "<html>full</html>", ["paywall-bypassed"]);
 
   const { query, variables } = calls[0].body;
   assert.match(query, /mutation SavePage\(\$input: SavePageInput!\)/);
-  assert.match(query, /\.\.\. on SaveError \{\s*errorCodes/);
+  assert.match(query, /\.\.\. on SaveError \{\s*errorCodes\s+message/);
   assert.equal(variables.input.url, "https://e.com/a");
   assert.equal(variables.input.originalContent, "<html>full</html>");
   assert.equal(variables.input.source, "api");
   assert.match(variables.input.clientRequestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.deepEqual(variables.input.labels, ["paywall-bypassed"]);
+  // SavePageInput.labels is [CreateLabelInput!]: objects with a name.
+  assert.deepEqual(variables.input.labels, [{ name: "paywall-bypassed" }]);
 });
 
 test("savePage omits labels when none are configured", async () => {
@@ -86,10 +100,12 @@ test("savePage omits labels when none are configured", async () => {
 });
 
 test("savePage raises the error codes Omnivore returns", async () => {
-  const { fetchImpl } = mockFetch(() => json({ data: { savePage: { errorCodes: ["BAD_REQUEST", "UNAUTHORIZED"] } } }));
+  const { fetchImpl } = mockFetch(() =>
+    json({ data: { savePage: { __typename: "SaveError", errorCodes: ["BAD_REQUEST", "UNAUTHORIZED"], message: "nope" } } }),
+  );
   const client = createOmnivoreClient({ apiUrl: "http://x", fetchImpl });
 
-  await assert.rejects(client.savePage("https://e.com/a", "<html></html>"), /BAD_REQUEST, UNAUTHORIZED/);
+  await assert.rejects(client.savePage("https://e.com/a", "<html></html>"), /BAD_REQUEST, UNAUTHORIZED \(nope\)/);
 });
 
 test("GraphQL errors, HTTP errors and timeouts surface as exceptions", async () => {

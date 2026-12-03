@@ -4,6 +4,8 @@ const express = require("express");
 const { parseTarget, TargetError } = require("./url");
 const { injectBaseTag, sanitizeHtml } = require("./sanitize");
 const { fetchVia, strategyFor, ttlFor } = require("./providers");
+const { createOmnivoreClient } = require("./omnivore");
+const { createWebhook } = require("./webhook");
 const { renderHomePage } = require("./views");
 
 // Sent with every proxied page. script-src 'none' is the real protection
@@ -30,9 +32,19 @@ function wantsRefresh(value) {
   return value !== undefined && value !== "0" && value !== "false";
 }
 
-function createApp({ config, cache, fetchImpl = fetch, lookup, log = () => {} }) {
+function createApp({ config, cache, fetchImpl = fetch, lookup, log = () => {}, omnivore }) {
   const app = express();
   app.disable("x-powered-by");
+
+  const client =
+    omnivore ||
+    createOmnivoreClient({
+      apiUrl: config.omnivore.apiUrl,
+      apiKey: config.omnivore.apiKey,
+      fetchImpl,
+      log,
+    });
+  const webhook = createWebhook({ config, cache, omnivore: client, fetchImpl, log });
 
   async function proxy(target, refresh) {
     if (refresh) {
@@ -68,6 +80,24 @@ function createApp({ config, cache, fetchImpl = fetch, lookup, log = () => {} })
     log(`archive fallback: ${target}`);
     return { redirect: archiveUrl(target) };
   }
+
+  // Parse the body here rather than app-wide: the proxy routes have no bodies
+  // and a malformed webhook should get JSON, not the HTML error page.
+  const parseWebhookJson = express.json({ limit: "1mb" });
+  app.post(
+    "/webhook/omnivore",
+    (req, res, next) => {
+      parseWebhookJson(req, res, (err) => {
+        if (!err) return next();
+        log(`webhook: invalid JSON: ${err.message}`);
+        res.status(400).json({ error: "invalid JSON" });
+      });
+    },
+    webhook.handler,
+  );
+
+  // Exposed for the tests, which need to wait for the background processing.
+  app.webhook = webhook;
 
   app.get("/health", (req, res) => {
     // The cache is optional, so a Redis outage is reported but not fatal.

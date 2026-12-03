@@ -2,32 +2,41 @@
 
 const { randomUUID } = require("node:crypto");
 
-// `article` takes either argument; Omnivore resolves id first, then slug.
-const ARTICLE_QUERY = `query Article($id: ID, $slug: String) {
-  article(id: $id, slug: $slug) {
-    id
-    slug
-    url
-    title
-    content
-    wordsCount
-  }
-}`;
-
-// savePage returns a union: SaveSuccess carries the request id back, SaveError
-// carries the reasons it refused.
-const SAVE_PAGE_MUTATION = `mutation SavePage($input: SavePageInput!) {
-  savePage(input: $input) {
-    ... on SaveSuccess {
-      clientRequestId
+// Omnivore's getArticleResolver scopes the lookup to the API key's own library
+// and ignores `username`; its slug argument also accepts a page id (it queries
+// id when the value is a UUID). The empty username is therefore correct here:
+// the value would only matter on a future schema change.
+const ARTICLE_QUERY = `query GetArticle($slug: String!, $username: String!) {
+  article(slug: $slug, username: $username) {
+    ... on ArticleSuccess {
+      article {
+        id
+        slug
+        url
+        title
+        content
+        wordsCount
+      }
     }
-    ... on SaveError {
+    ... on ArticleError {
       errorCodes
     }
   }
 }`;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// SavePageInput.labels is [CreateLabelInput!], i.e. objects, not names.
+const SAVE_PAGE_MUTATION = `mutation SavePage($input: SavePageInput!) {
+  savePage(input: $input) {
+    ... on SaveSuccess {
+      url
+      clientRequestId
+    }
+    ... on SaveError {
+      errorCodes
+      message
+    }
+  }
+}`;
 
 /**
  * Thin Omnivore GraphQL client. It only knows the two operations the sidecar
@@ -65,25 +74,23 @@ function createOmnivoreClient({ apiUrl, apiKey, fetchImpl = fetch, timeoutMs = 1
     return body.data;
   }
 
-  /** The article behind a slug or id, or null when Omnivore has no such page. */
+  /** The article behind a slug or page id, or null when Omnivore has no such page. */
   async function getArticle(slugOrId) {
     if (!slugOrId) throw new Error("getArticle needs a slug or id");
 
-    const byId = UUID.test(slugOrId);
-    let article = (await request(ARTICLE_QUERY, byId ? { id: slugOrId } : { slug: slugOrId })).article;
+    const result = (await request(ARTICLE_QUERY, { slug: slugOrId, username: "" })).article;
 
-    // A slug can look like a UUID and vice versa; one lookup with the other
-    // argument is cheaper than asking callers to know which they hold.
-    if (!article) {
-      article = (await request(ARTICLE_QUERY, byId ? { slug: slugOrId } : { id: slugOrId })).article;
+    if (result?.errorCodes?.length) {
+      if (result.errorCodes.includes("NOT_FOUND")) return null;
+      throw new Error(`Omnivore article lookup failed: ${result.errorCodes.join(", ")}`);
     }
 
-    return article || null;
+    return result?.article || null;
   }
 
   /**
-   * Write fetched HTML back over an existing page. The original URL is reused
-   * so Omnivore updates the page instead of creating a second one.
+   * Write fetched HTML back over an existing page. savePage upserts by URL, so
+   * the original URL reuses the existing item instead of creating a second one.
    */
   async function savePage(url, html, labels = []) {
     const input = {
@@ -91,16 +98,15 @@ function createOmnivoreClient({ apiUrl, apiKey, fetchImpl = fetch, timeoutMs = 1
       url,
       source: "api",
       originalContent: html,
+      labels: labels.filter(Boolean).map((name) => ({ name })),
     };
+    if (input.labels.length === 0) delete input.labels;
 
-    const wanted = labels.filter(Boolean);
-    if (wanted.length > 0) input.labels = wanted;
-
-    const data = await request(SAVE_PAGE_MUTATION, { input });
-    const result = data?.savePage;
+    const result = (await request(SAVE_PAGE_MUTATION, { input })).savePage;
 
     if (result?.errorCodes?.length) {
-      throw new Error(`Omnivore savePage failed: ${result.errorCodes.join(", ")}`);
+      const detail = result.message ? ` (${result.message})` : "";
+      throw new Error(`Omnivore savePage failed: ${result.errorCodes.join(", ")}${detail}`);
     }
     if (!result) {
       throw new Error("Omnivore savePage returned no result");
@@ -113,4 +119,4 @@ function createOmnivoreClient({ apiUrl, apiKey, fetchImpl = fetch, timeoutMs = 1
   return { getArticle, savePage };
 }
 
-module.exports = { createOmnivoreClient, ARTICLE_QUERY, SAVE_PAGE_MUTATION };
+module.exports = { ARTICLE_QUERY, SAVE_PAGE_MUTATION, createOmnivoreClient };
