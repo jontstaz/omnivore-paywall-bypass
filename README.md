@@ -1,51 +1,238 @@
-# smart-paywall-proxy
+# omnivore-paywall-bypass
 
-Paywall-bypass front end. Given `/?url=<article>` it:
+A webhook sidecar for a self-hosted [Omnivore](https://github.com/omnivore-app/omnivore).
+When Omnivore saves a page that turns out to be paywalled or truncated, this service
+fetches the full article through the existing `13ft` → `ladder-go` failover chain and
+writes it back through Omnivore's GraphQL API.
 
-1. returns the cached copy from Redis, if there is one;
-2. otherwise asks the `13ft` and `ladder-go` helper services in turn, 13ft first,
-   skipping any that time out, fail, or return a block page;
-3. otherwise redirects to archive.today.
+The official Omnivore images are untouched: everything happens through the API, so an
+upstream upgrade cannot break the integration.
 
-Successful pages are stripped of scripts, served with `script-src 'none'`, and cached
-for 5 to 60 minutes depending on the site.
+It also still serves the original proxy at `/` — `/?url=<article>` fetches a page
+through the same providers and returns it sanitized, with archive.today as the
+last resort.
 
-Endpoints: `/` (form, or `?url=…&refresh=1`), `/archive?url=…`, `/health`, `/stats`.
+## How it works
 
-## Configuration
+```text
+Omnivore save ──► PAGE_CREATED webhook ──► sidecar :3000/webhook/omnivore
+                                               │
+                                    GET article (GraphQL)
+                                               │
+                                  paywalled or truncated?
+                                     │ no         │ yes
+                                     ▼            ▼
+                                   skip      13ft → ladder-go
+                                                  │ (ladder-go can call
+                                                  │  FlareSolverr for
+                                                  │  Cloudflare titles)
+                                                  ▼
+                                        sanitize, measure text
+                                                  │
+                                   ≥20% longer and > MIN_CONTENT_LENGTH?
+                                     │ no            │ yes
+                                     ▼               ▼
+                                  abort        savePage mutation
+                                               (originalContent = HTML)
+```
+
+1. Omnivore POSTs `{ action, userId, page }` for a new page and waits at most 10 s.
+   The sidecar answers `202 Accepted` immediately and works in the background.
+2. It reads the stored article through the GraphQL `article` query and measures the
+   stripped text. Short text (below `MIN_CONTENT_LENGTH`) or a subscription phrase
+   (`"already a subscriber"`, …) marks it as paywalled.
+3. The URL goes through `13ft` first, then `ladder-go`. `ladder-go` applies the
+   ruleset in `ladder/ruleset.yaml` (and the upstream `everywall/ladder-rules` file
+   for everything else), using Googlebot headers or FlareSolverr where a publisher
+   needs them. archive.today is deliberately not used here: a CAPTCHA page would be
+   saved as the article.
+4. The result is stripped of scripts, gets a `<base>` for its relative links, and is
+   written back with `savePage` — but only if it contains at least 20 % more text
+   than Omnivore already had and clears the minimum length. Otherwise the original
+   article is left alone.
+5. A cooldown keyed by URL and page id (10 minutes by default) stops the
+   `PAGE_CREATED` that `savePage` itself emits from starting over.
+
+## Setup
+
+### 1. Configuration
+
+```sh
+cp .env.example .env
+```
+
+Fill in at least:
+
+| Variable | Meaning |
+| --- | --- |
+| `OMNIVORE_API_URL` | GraphQL endpoint, e.g. `http://omnivore-api:4000/api/graphql` |
+| `OMNIVORE_API_KEY` | API key from Omnivore: **Settings → API Keys** |
+| `WEBHOOK_SECRET` | Optional. When set, the webhook must carry `?token=…`, `Authorization: <secret>` or `X-Webhook-Secret: <secret>` |
+| `MIN_CONTENT_LENGTH` | Text shorter than this is treated as truncated (default `500`) |
+| `OMNIVORE_BYPASS_LABEL` | Optional label attached to unlocked articles, e.g. `paywall-bypassed` |
+
+The rest — `TIMEOUT`, `MAX_BYTES`, the provider URLs, `FLARESOLVERR_HOST`,
+`WEBHOOK_COOLDOWN_SECONDS`, `REDIS_URL` — is documented in `.env.example`.
+
+### 2. Start the stack
+
+```sh
+docker compose up -d --build          # sidecar + 13ft + ladder-go
+docker compose --profile redis up -d  # optional shared cache
+```
+
+`FLARESOLVERR_HOST` points at an existing FlareSolverr instance; this stack does not
+run one. `ladder-go` appends `/v1` to that host itself, so do not include `/v1` in
+`FLARESOLVERR_HOST` (the `FLARESOLVERR_URL` variable is the same address *with* `/v1`,
+kept for tools that want the full endpoint).
+
+Check it came up:
+
+```sh
+curl -s localhost:3000/health
+# {"status":"ok","cache":"down"}   ← cache down is fine, Redis is optional
+```
+
+### 3. Register the webhook in Omnivore
+
+In the Omnivore web UI open **Settings → Webhooks** (some versions list it under
+**Settings → Integrations**), add a webhook and choose:
+
+- **URL**: `http://<sidecar-host>:3000/webhook/omnivore`
+  (append `?token=<WEBHOOK_SECRET>` when you set one)
+- **Event types**: `PAGE_CREATED` only
+- **Method**: `POST`, **Content type**: `application/json`
+
+If your build has no working webhook form, create it through the API instead:
+
+```sh
+curl -sS -X POST "$OMNIVORE_API_URL" \
+  -H "Authorization: $OMNIVORE_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "query": "mutation SetWebhook($input: SetWebhookInput!) { setWebhook(input: $input) { ... on SetWebhookSuccess { webhook { id url eventTypes } } ... on SetWebhookError { errorCodes } } }",
+    "variables": { "input": {
+      "url": "http://<sidecar-host>:3000/webhook/omnivore",
+      "eventTypes": ["PAGE_CREATED"],
+      "method": "POST",
+      "contentType": "application/json",
+      "enabled": true
+    } }
+  }'
+```
+
+The URL is fetched by the Omnivore API container, so it must be reachable from
+there — `http://host.docker.internal:3000/…`, the compose service name, or the LAN
+address, not `localhost` unless both run in the same container.
+
+### 4. Watch it work
+
+Save a paywalled article and follow the sidecar log:
+
+```sh
+docker compose logs -f omnivore-paywall-bypass
+```
+
+```text
+webhook: accepted PAGE_CREATED https://www.smh.com.au/politics/federal/budget-2026
+webhook: paywall detected on https://www.smh.com.au/… (only 180 chars of text)
+13ft: failed for https://www.smh.com.au/…: ECONNREFUSED
+webhook: updated https://www.smh.com.au/… via ladder-go (180 -> 7421 chars)
+```
+
+Every outcome logs one line: `skipped`, `paywall detected`, `updated`, `aborted` or
+`failed`, with the reason.
+
+## The ruleset
+
+`ladder/ruleset.yaml` adds rules for Australian mastheads. `ladder-go` loads it
+before the upstream file:
+
+```yaml
+RULESET: "/ruleset.yaml;https://raw.githubusercontent.com/everywall/ladder-rules/main/ruleset.yaml"
+```
+
+Both files are parsed and appended, and the first matching rule wins, so anything in
+our file shadows an upstream rule for the same domain; every other site still gets
+the upstream rules.
+
+Three groups:
+
+- **FlareSolverr** (`www.smh.com.au`, `www.theage.com.au`,
+  `www.brisbanetimes.com.au`, `www.watoday.com.au`, `www.afr.com`): the article only
+  appears in a real browser, so the page is rendered and the injection removes the
+  overlay from the rendered DOM.
+- **Googlebot headers** (News Corp: `news.com.au`, `dailytelegraph.com.au`,
+  `heraldsun.com.au`, … `theaustralian.com.au`): the crawler build of the page has
+  the whole article, so no browser is needed.
+- **Googlebot headers, regional and independent** (`canberratimes.com.au`,
+  `theland.com.au`, `thewest.com.au`, `crikey.com.au`, `thesaturdaypaper.com.au`, …).
+
+Every rule ends with the same `head` injection. It un-hides any paywall/regwall/piano
+element that still holds article paragraphs (more than two `<p>`), removes the ones
+that are just offers, and restores scrolling on `<html>`/`<body>`.
+
+To add a publisher, copy a group and either change its `domains` list or add a new
+rule; the script is a YAML anchor (`*paywall-removal`), so it is defined once.
+
+## Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/webhook/omnivore` | Omnivore webhook; `202` when accepted, `401` with a bad secret, `200` for ignored events |
+| `GET` | `/?url=…&refresh=1` | Original proxy: fetch, sanitize and return a page |
+| `GET` | `/archive?url=…` | Redirect to archive.today for a URL |
+| `GET` | `/health` | Liveness plus cache state |
+| `GET` | `/stats` | Proxy hit/miss counters |
+
+## Configuration reference
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `3000` | Listen port |
-| `TIMEOUT` | `5000` | Per-provider budget in ms, including the body |
+| `TIMEOUT` | `20000` | Per-provider budget in ms, covering the body |
 | `MAX_BYTES` | `5242880` | Larger provider responses count as a failure |
-| `REDIS_URL` | `redis://redis:6379` | Cache; optional, the app keeps working without it |
+| `REDIS_URL` | `redis://redis:6379` | Shared cache and webhook cooldown; optional |
 | `LADDER13FT_URL` | `http://ladder13ft:5000` | 13ft provider (its gunicorn listens on 5000) |
 | `LADDER_GO_URL` | `http://ladder-go:8080` | ladder-go provider |
 | `ALLOW_PRIVATE_TARGETS` | `false` | Permit targets on loopback, LAN and other private ranges |
+| `OMNIVORE_API_URL` | `http://omnivore-api:4000/api/graphql` | Omnivore GraphQL endpoint |
+| `OMNIVORE_API_KEY` | — | Omnivore API key, sent as the `Authorization` header |
+| `WEBHOOK_SECRET` | — | Shared secret for the webhook (query, `Authorization` or `X-Webhook-Secret`) |
+| `MIN_CONTENT_LENGTH` | `500` | Articles with less text are treated as truncated |
+| `OMNIVORE_BYPASS_LABEL` | — | Label applied after a successful unlock |
+| `WEBHOOK_COOLDOWN_SECONDS` | `600` | Duplicate-processing window; `0` disables it |
+
+Short-form domains (`x.com`, `twitter.com`, `reddit.com`, `github.com`) are exempt
+from the length rule, since their posts really are short.
 
 ## Safety
 
-It fetches whatever URL it is given, so:
-
-- only `http`/`https` URLs without credentials are accepted;
-- targets that are, or resolve to, private, loopback or link-local addresses are
-  refused with a 400, as are `localhost`, `.local`, `.internal` and single-label names;
-- the providers still resolve names themselves, so that check is defence in depth.
-  The real control is network policy: the cluster manifests stop the provider pods
-  from reaching private address ranges. Keep the service on the LAN.
+- Only `http`/`https` URLs without credentials are accepted by the proxy; targets
+  that are, or resolve to, private, loopback or link-local addresses are refused with
+  a 400 unless `ALLOW_PRIVATE_TARGETS` is set.
+- Provider output is stripped of scripts and served with `script-src 'none'`.
+- The webhook only ever overwrites an article when the new text is meaningfully
+  longer, never when the provider returned a block or challenge page.
+- `POST /webhook/omnivore` is open unless `WEBHOOK_SECRET` is set, and it makes the
+  sidecar fetch arbitrary URLs. Set the secret whenever the port is not private, and
+  keep it on the LAN.
 
 ## Layout
 
 ```text
 src/server.js     startup and graceful shutdown
-src/app.js        routes and the cache-then-providers-then-archive flow
+src/app.js        routes, the proxy flow, and the webhook mount
 src/providers.js  provider order, cache TTLs, size- and time-limited fetching
 src/url.js        URL validation and private-address checks
 src/detect.js     block and challenge page detection
 src/sanitize.js   script stripping and <base> injection
+src/paywall.js    truncation and paywall-phrase detection
+src/omnivore.js   GraphQL client: article query and savePage mutation
+src/webhook.js    signature check, payload parsing, bypass pipeline, cooldown
 src/cache.js      Redis cache that never blocks a request; in-memory cache for tests
 src/views.js      the home page
+ladder/           custom ladder-go ruleset
 test/             node:test suites (no extra dependencies)
 ```
 
@@ -64,6 +251,6 @@ git tag v2.0.0 && git push origin v2.0.0
 ```
 
 The `build` workflow runs the tests, then publishes
-`ghcr.io/cookingmeister/smart-paywall-proxy:2.0.0`. The first publish creates the package as
-private; set it to public once under the package's settings on GitHub so the cluster
-can pull it without a credential.
+`ghcr.io/cookingmeister/smart-paywall-proxy:2.0.0`. The first publish creates the
+package as private; set it to public once under the package's settings on GitHub so
+the cluster can pull it without a credential.

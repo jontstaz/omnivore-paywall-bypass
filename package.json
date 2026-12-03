@@ -2,7 +2,7 @@
   "name": "smart-paywall-proxy",
   "version": "2.0.0",
   "private": true,
-  "description": "Paywall-bypass front end over 13ft and ladder, with a Redis cache and an archive.today fallback",
+  "description": "Paywall-bypass proxy over 13ft and ladder, plus an Omnivore PAGE_CREATED webhook sidecar that repairs paywalled and truncated saves",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
